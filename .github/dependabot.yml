@@ -1,15 +1,23 @@
 version: 2
+# Dependency PRs go to develop (feature flow); main only receives releases.
 updates:
   - package-ecosystem: github-actions
     directory: /
+    target-branch: develop
     schedule:
       interval: weekly
     commit-message:
       prefix: ci
   - package-ecosystem: pip
     directory: /
+    target-branch: develop
     schedule:
       interval: monthly
     commit-message:
       prefix: build
     open-pull-requests-limit: 5
+    ignore:
+      # The stack is pinned (Airflow 2.7, dbt 1.8); major upgrades are planned
+      # manually because they change APIs (Airflow 3, dbt >= 1.11).
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
