@@ -65,7 +65,12 @@ DBT_PROJECT_DIR = os.getenv("DBT_PROJECT_DIR", "/opt/airflow/dbt")
 # folder so it never fights with the dbt container over file ownership.
 DBT_TARGET_PATH = "/tmp/dbt_target"
 DBT_LOG_PATH = "/tmp/dbt_logs"
+AIRFLOW_TARGETS = ["dev", "prod"]
+# DBT_TARGET may hold a target Airflow does not offer (e.g. "ci" in GitHub
+# Actions); fall back to dev instead of failing the DAG import.
 DEFAULT_TARGET = os.getenv("DBT_TARGET", "dev")
+if DEFAULT_TARGET not in AIRFLOW_TARGETS:
+    DEFAULT_TARGET = "dev"
 LAYERS = ("bronze", "silver", "gold")
 
 DBT_ENV = {
@@ -172,7 +177,7 @@ with DAG(
         "target": Param(
             DEFAULT_TARGET,
             type="string",
-            enum=["dev", "prod"],
+            enum=AIRFLOW_TARGETS,
             description="dbt target / environment to build",
         ),
         "full_refresh": Param(False, type="boolean", description="Rebuild all tables from scratch"),

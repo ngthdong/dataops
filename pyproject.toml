@@ -1,0 +1,8 @@
+[tool.black]
+line-length = 110
+target-version = ["py39"]
+extend-exclude = "(airflow/logs|dbt/target|dbt/dbt_packages)"
+
+[tool.pytest.ini_options]
+testpaths = ["airflow/tests", "scripts/tests"]
+filterwarnings = ["ignore::DeprecationWarning", "ignore::UserWarning"]

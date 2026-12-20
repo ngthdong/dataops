@@ -1,0 +1,54 @@
+name: dbt docs
+
+# Build the dbt documentation site (models, tests, lineage graph) against a
+# fresh database so the catalog has real column types and row counts, and
+# publish it to GitHub Pages. Enable Pages with "Source: GitHub Actions".
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Generate dbt docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DBT_PROFILES_DIR: ${{ github.workspace }}/dbt
+      DBT_TRIGGERED_BY: github-actions-docs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-dbt
+      - uses: ./.github/actions/setup-sqlserver
+      - name: Build models and generate docs
+        working-directory: dbt
+        run: |
+          dbt run --target ci
+          dbt docs generate --target ci
+          mkdir -p ../site
+          cp target/index.html target/manifest.json target/catalog.json ../site/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    name: Publish to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
