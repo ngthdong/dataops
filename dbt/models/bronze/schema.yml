@@ -1,0 +1,279 @@
+version: 2
+
+# Bronze layer: one view per source table. Columns are renamed to snake_case,
+# strings trimmed, empty strings turned into NULL, codes upper-cased and
+# amounts cast to fixed-precision decimals. No joins, no business rules.
+
+models:
+  - name: brnz_customers
+    description: "Customers from Sales.Customer (individuals and stores), one row per customer."
+    data_tests:
+      - min_row_count: {min_rows: 1000}
+    columns:
+      - name: customer_id
+        description: Primary key of the customer.
+        data_tests: [unique, not_null]
+      - name: person_id
+        description: Person behind an individual customer (NULL for pure store accounts).
+        data_tests:
+          - relationships: {to: ref('brnz_persons'), field: person_id}
+      - name: store_id
+        description: Store behind a reseller customer (NULL for individuals).
+      - name: territory_id
+        description: Sales territory the customer belongs to.
+        data_tests:
+          - not_null
+          - relationships: {to: ref('brnz_territories'), field: territory_id}
+      - name: account_number
+        description: Business account number (upper-cased, e.g. AW00000001).
+        data_tests: [unique, not_null]
+      - name: modified_date
+        description: Last time the source row changed.
+        data_tests: [not_null, not_in_future]
+
+  - name: brnz_persons
+    description: "People from Person.Person, one row per person."
+    columns:
+      - name: person_id
+        description: Primary key (BusinessEntityID).
+        data_tests: [unique, not_null]
+      - name: person_type
+        description: "SC store contact, IN individual customer, SP sales person, EM employee, VC vendor contact, GC general contact."
+        data_tests:
+          - not_null
+          - accepted_values: {values: ['SC', 'IN', 'SP', 'EM', 'VC', 'GC']}
+      - name: title
+        description: Courtesy title (Mr., Ms., ...), NULL when blank.
+      - name: first_name
+        description: First name (trimmed).
+        data_tests: [not_null]
+      - name: middle_name
+        description: Middle name or initial, NULL when blank.
+      - name: last_name
+        description: Last name (trimmed).
+        data_tests: [not_null]
+      - name: suffix
+        description: Name suffix (Jr., Sr., ...), NULL when blank.
+      - name: email_promotion
+        description: "Marketing preference: 0 no e-mail, 1 AdventureWorks only, 2 AdventureWorks and partners."
+        data_tests:
+          - accepted_values: {values: [0, 1, 2], quote: false}
+      - name: modified_date
+        description: Last time the source row changed.
+        data_tests: [not_null, not_in_future]
+
+  - name: brnz_orders
+    description: "Sales order headers from Sales.SalesOrderHeader, one row per order."
+    data_tests:
+      - min_row_count: {min_rows: 1000}
+      - dbt_utils.expression_is_true:
+          expression: "abs(total_amount - (subtotal + tax_amount + freight)) < 0.01"
+          config: {severity: error}
+    columns:
+      - name: order_id
+        description: Primary key of the order (SalesOrderID).
+        data_tests: [unique, not_null]
+      - name: order_number
+        description: Human-readable order number (SOxxxxx).
+        data_tests: [unique, not_null]
+      - name: purchase_order_number
+        description: Customer purchase order reference (resellers only).
+      - name: customer_id
+        description: Customer who placed the order.
+        data_tests:
+          - not_null
+          - relationships: {to: ref('brnz_customers'), field: customer_id}
+      - name: sales_person_id
+        description: Sales person responsible (NULL for online orders).
+      - name: territory_id
+        description: Territory the order was booked in.
+        data_tests:
+          - relationships: {to: ref('brnz_territories'), field: territory_id}
+      - name: order_date
+        description: Date the order was placed.
+        data_tests:
+          - not_null
+          - date_in_range: {min_date: "{{ var('min_valid_order_date') }}"}
+      - name: due_date
+        description: Date the order is due to the customer.
+        data_tests: [not_null]
+      - name: ship_date
+        description: Date the order was shipped (NULL if not shipped yet).
+      - name: status
+        description: "1 in process, 2 approved, 3 backordered, 4 rejected, 5 shipped, 6 cancelled."
+        data_tests:
+          - not_null
+          - accepted_values: {values: [1, 2, 3, 4, 5, 6], quote: false}
+      - name: online_order_flag
+        description: 1 when the customer ordered online, 0 when through a sales person.
+        data_tests:
+          - accepted_values: {values: [0, 1], quote: false}
+      - name: subtotal
+        description: Sum of the order lines, before tax and freight.
+        data_tests:
+          - positive_value: {allow_zero: true}
+      - name: tax_amount
+        description: Tax amount.
+        data_tests:
+          - positive_value: {allow_zero: true}
+      - name: freight
+        description: Shipping cost.
+        data_tests:
+          - positive_value: {allow_zero: true}
+      - name: total_amount
+        description: Amount due = subtotal + tax_amount + freight.
+        data_tests:
+          - not_null
+          - positive_value
+      - name: modified_date
+        description: Last time the source row changed.
+        data_tests: [not_null, not_in_future]
+
+  - name: brnz_order_details
+    description: "Order lines from Sales.SalesOrderDetail, one row per order line."
+    columns:
+      - name: order_detail_id
+        description: Primary key of the order line.
+        data_tests: [unique, not_null]
+      - name: order_id
+        description: Order the line belongs to.
+        data_tests:
+          - not_null
+          - relationships: {to: ref('brnz_orders'), field: order_id}
+      - name: product_id
+        description: Product sold on this line.
+        data_tests:
+          - not_null
+          - relationships: {to: ref('brnz_products'), field: product_id}
+      - name: special_offer_id
+        description: Promotion applied to the line (1 = no discount).
+        data_tests: [not_null]
+      - name: carrier_tracking_number
+        description: Shipment tracking number, NULL when not available.
+      - name: quantity
+        description: Units ordered.
+        data_tests: [not_null, positive_value]
+      - name: unit_price
+        description: Selling price of one unit.
+        data_tests:
+          - not_null
+          - positive_value: {allow_zero: true}
+      - name: unit_price_discount
+        description: Discount as a fraction of the unit price (0 - 1).
+        data_tests:
+          - dbt_utils.accepted_range: {min_value: 0, max_value: 1}
+      - name: line_total
+        description: Line amount = unit_price * (1 - discount) * quantity.
+        data_tests:
+          - not_null
+          - positive_value: {allow_zero: true}
+      - name: modified_date
+        description: Last time the source row changed.
+        data_tests: [not_null, not_in_future]
+
+  - name: brnz_products
+    description: "Products from Production.Product, one row per product (active and discontinued)."
+    columns:
+      - name: product_id
+        description: Primary key of the product.
+        data_tests: [unique, not_null]
+      - name: product_name
+        description: Product name (trimmed).
+        data_tests: [unique, not_null]
+      - name: product_number
+        description: Unique product code (upper-cased).
+        data_tests: [unique, not_null]
+      - name: color
+        description: Product colour, NULL when not applicable.
+      - name: list_price
+        description: Current selling price.
+        data_tests:
+          - not_null
+          - positive_value: {allow_zero: true}
+      - name: standard_cost
+        description: Standard cost of the product.
+        data_tests:
+          - not_null
+          - positive_value: {allow_zero: true}
+      - name: size
+        description: Product size, NULL when not applicable.
+      - name: weight
+        description: Product weight, NULL when not applicable.
+      - name: subcategory_id
+        description: Subcategory of the product (NULL for components without one).
+        data_tests:
+          - relationships: {to: ref('brnz_product_subcategories'), field: subcategory_id}
+      - name: product_line
+        description: "R road, M mountain, T touring, S standard; NULL when not set."
+        data_tests:
+          - accepted_values: {values: ['R', 'M', 'T', 'S']}
+      - name: product_class
+        description: "H high, M medium, L low; NULL when not set."
+        data_tests:
+          - accepted_values: {values: ['H', 'M', 'L']}
+      - name: product_style
+        description: "W womens, M mens, U universal; NULL when not set."
+        data_tests:
+          - accepted_values: {values: ['W', 'M', 'U']}
+      - name: sell_start_date
+        description: Date the product went on sale.
+        data_tests: [not_null]
+      - name: sell_end_date
+        description: Date the product stopped being sold (NULL if still sold).
+      - name: discontinued_date
+        description: Date the product was discontinued (NULL if active).
+      - name: modified_date
+        description: Last time the source row changed.
+        data_tests: [not_null, not_in_future]
+
+  - name: brnz_product_subcategories
+    description: "Product subcategories from Production.ProductSubcategory."
+    columns:
+      - name: subcategory_id
+        description: Primary key of the subcategory.
+        data_tests: [unique, not_null]
+      - name: category_id
+        description: Parent category.
+        data_tests:
+          - not_null
+          - relationships: {to: ref('brnz_product_categories'), field: category_id}
+      - name: subcategory_name
+        description: Subcategory name.
+        data_tests: [unique, not_null]
+      - name: modified_date
+        description: Last time the source row changed.
+        data_tests: [not_null]
+
+  - name: brnz_product_categories
+    description: "Product categories from Production.ProductCategory."
+    columns:
+      - name: category_id
+        description: Primary key of the category.
+        data_tests: [unique, not_null]
+      - name: category_name
+        description: Category name (Bikes, Components, Clothing, Accessories).
+        data_tests: [unique, not_null]
+      - name: modified_date
+        description: Last time the source row changed.
+        data_tests: [not_null]
+
+  - name: brnz_territories
+    description: "Sales territories from Sales.SalesTerritory."
+    columns:
+      - name: territory_id
+        description: Primary key of the territory.
+        data_tests: [unique, not_null]
+      - name: territory_name
+        description: Territory name (e.g. Northwest, Canada).
+        data_tests: [unique, not_null]
+      - name: country_region_code
+        description: ISO country/region code (US, CA, FR, DE, AU, GB).
+        data_tests: [not_null]
+      - name: territory_group
+        description: Geographic group of the territory.
+        data_tests:
+          - not_null
+          - accepted_values: {values: ['North America', 'Europe', 'Pacific']}
+      - name: modified_date
+        description: Last time the source row changed.
+        data_tests: [not_null]

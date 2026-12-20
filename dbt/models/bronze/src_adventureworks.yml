@@ -1,0 +1,142 @@
+version: 2
+
+# ---------------------------------------------------------------------------
+# Raw sources: AdventureWorks2014 OLTP database.
+#
+# Freshness (dbt source freshness) uses each table's ModifiedDate column.
+# Expected data latency is documented per table in `meta.expected_latency`:
+#   - transactional tables (orders, order lines): loaded daily  -> warn 24h / error 48h
+#   - master data (customers, persons):           loaded daily  -> warn 48h / error 7d
+#   - reference data (products, categories, ...): changes rarely -> warn 30d / error 90d
+#
+# NOTE: AdventureWorks2014 is a static sample whose newest row is from 2014,
+# so every freshness check reports ERROR against today's date. Pipelines
+# therefore run freshness in "report" mode by default (FRESHNESS_ENFORCE=false)
+# and only block when FRESHNESS_ENFORCE=true. See docs/TESTING.md.
+# ---------------------------------------------------------------------------
+
+sources:
+  - name: adventureworks
+    description: Sales schema of the AdventureWorks2014 OLTP database.
+    database: "{{ env_var('DBT_SOURCE_DATABASE', 'AdventureWorks2014') }}"
+    schema: Sales
+    loaded_at_field: ModifiedDate
+    freshness:
+      warn_after: {count: 24, period: hour}
+      error_after: {count: 48, period: hour}
+    tables:
+      - name: SalesOrderHeader
+        description: One row per sales order (header-level amounts, dates, customer, territory).
+        meta:
+          expected_latency: "Daily batch load; new orders visible within 24 hours."
+        columns:
+          - name: SalesOrderID
+            description: Primary key of the sales order.
+            data_tests:
+              - unique
+              - not_null
+      - name: SalesOrderDetail
+        description: One row per product line item of a sales order.
+        meta:
+          expected_latency: "Daily batch load together with SalesOrderHeader."
+        columns:
+          - name: SalesOrderDetailID
+            description: Primary key of the order line.
+            data_tests:
+              - unique
+              - not_null
+      - name: Customer
+        description: Customers (individuals and stores).
+        meta:
+          expected_latency: "Master data, refreshed daily; up to 7 days tolerated."
+        freshness:
+          warn_after: {count: 48, period: hour}
+          error_after: {count: 7, period: day}
+        columns:
+          - name: CustomerID
+            description: Primary key of the customer.
+            data_tests:
+              - unique
+              - not_null
+      - name: SalesTerritory
+        description: Sales territories (regions) the company sells into.
+        meta:
+          expected_latency: "Reference data, changes a few times a year."
+        freshness:
+          warn_after: {count: 30, period: day}
+          error_after: {count: 90, period: day}
+        columns:
+          - name: TerritoryID
+            description: Primary key of the territory.
+            data_tests:
+              - unique
+              - not_null
+
+  - name: adventureworks_production
+    description: Production schema of AdventureWorks2014 (product catalogue).
+    database: "{{ env_var('DBT_SOURCE_DATABASE', 'AdventureWorks2014') }}"
+    schema: Production
+    loaded_at_field: ModifiedDate
+    meta:
+      expected_latency: "Reference data, changes rarely; up to 90 days tolerated."
+    freshness:
+      warn_after: {count: 30, period: day}
+      error_after: {count: 90, period: day}
+    tables:
+      - name: Product
+        description: Products sold or used to build sold products.
+        columns:
+          - name: ProductID
+            description: Primary key of the product.
+            data_tests:
+              - unique
+              - not_null
+      - name: ProductSubcategory
+        description: Product subcategories (e.g. Mountain Bikes).
+        columns:
+          - name: ProductSubcategoryID
+            description: Primary key of the subcategory.
+            data_tests:
+              - unique
+              - not_null
+      - name: ProductCategory
+        description: High-level product categories (Bikes, Components, Clothing, Accessories).
+        columns:
+          - name: ProductCategoryID
+            description: Primary key of the category.
+            data_tests:
+              - unique
+              - not_null
+
+  - name: adventureworks_person
+    description: Person schema of AdventureWorks2014.
+    database: "{{ env_var('DBT_SOURCE_DATABASE', 'AdventureWorks2014') }}"
+    schema: Person
+    loaded_at_field: ModifiedDate
+    freshness:
+      warn_after: {count: 48, period: hour}
+      error_after: {count: 7, period: day}
+    tables:
+      - name: Person
+        description: People (customers, employees, vendor contacts).
+        meta:
+          expected_latency: "Master data, refreshed daily; up to 7 days tolerated."
+        columns:
+          - name: BusinessEntityID
+            description: Primary key of the person.
+            data_tests:
+              - unique
+              - not_null
+
+  # Pipeline metadata written by the dbt hooks (macros/audit.sql). The schema
+  # follows the environment prefix: audit (dev), ci_audit, prod_audit.
+  - name: pipeline_audit
+    description: dbt run results and deployment history written by the pipeline itself.
+    database: "{{ target.database }}"
+    schema: "{{ 'audit' if target.name == 'dev' else target.name ~ '_audit' }}"
+    freshness: null
+    tables:
+      - name: dbt_run_results
+        description: One row per model, test, seed or snapshot executed by dbt.
+      - name: deployment_history
+        description: One row per deployment event (started, success, failed, rolled_back).
