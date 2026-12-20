@@ -1,0 +1,121 @@
+name: Rollback
+
+# Manual rollback (see docs/DEPLOYMENT_RUNBOOK.md)
+#   mode=redeploy : deploy an older, known-good Git ref (code rollback)
+#   mode=restore  : restore the data of an environment from the backup taken
+#                   before the last production deployment (data rollback;
+#                   requires the external database secrets)
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to roll back
+        type: choice
+        options: [production, development]
+        default: production
+      mode:
+        description: redeploy = deploy an older ref, restore = restore data from backup
+        type: choice
+        options: [redeploy, restore]
+        default: redeploy
+      ref:
+        description: Git ref (tag, branch or SHA) to redeploy (mode=redeploy)
+        required: false
+        default: ""
+      reason:
+        description: Why are we rolling back?
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.event.inputs.environment == 'production' && 'main' || 'develop' }}
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    name: Rollback ${{ github.event.inputs.environment }} (${{ github.event.inputs.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: ${{ github.event.inputs.environment }}
+    env:
+      TARGET: ${{ github.event.inputs.environment == 'production' && 'prod' || 'dev' }}
+      MODE: ${{ github.event.inputs.mode }}
+      ROLLBACK_REF: ${{ github.event.inputs.ref }}
+      REASON: ${{ github.event.inputs.reason }}
+      DEPLOYMENT_ID: rollback-${{ github.run_id }}-${{ github.run_attempt }}
+      DBT_TRIGGERED_BY: github-actions-rollback
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+      EXTERNAL_DB: ${{ secrets.DBT_SQLSERVER_HOST != '' }}
+    steps:
+      - name: Validate inputs
+        run: |
+          if [ "$MODE" = redeploy ] && [ -z "$ROLLBACK_REF" ]; then
+            echo "::error::mode=redeploy needs a ref (tag, branch or commit SHA)"; exit 1
+          fi
+          if [ "$MODE" = restore ] && [ "$EXTERNAL_DB" != true ]; then
+            echo "::error::mode=restore needs the DBT_SQLSERVER_* secrets (there is no persistent database to restore)"; exit 1
+          fi
+          echo "Rollback of $TARGET ($MODE ${ROLLBACK_REF}) requested by $GITHUB_ACTOR: $REASON" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.mode == 'redeploy' && github.event.inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/setup-dbt
+
+      - name: Use the configured database server
+        if: env.EXTERNAL_DB == 'true'
+        env:
+          HOST: ${{ secrets.DBT_SQLSERVER_HOST }}
+          PORT: ${{ secrets.DBT_SQLSERVER_PORT }}
+          USER_: ${{ secrets.DBT_SQLSERVER_USER }}
+          PASSWORD: ${{ secrets.DBT_SQLSERVER_PASSWORD }}
+          DATABASE: ${{ secrets.DBT_SQLSERVER_DATABASE }}
+        run: |
+          echo "::add-mask::$PASSWORD"
+          {
+            echo "DBT_SQLSERVER_HOST=$HOST"
+            echo "DBT_SQLSERVER_PORT=${PORT:-1433}"
+            echo "DBT_SQLSERVER_USER=$USER_"
+            echo "DBT_SQLSERVER_PASSWORD=$PASSWORD"
+            echo "DBT_SQLSERVER_DATABASE=${DATABASE:-AdventureWorks2014}"
+          } >> "$GITHUB_ENV"
+
+      - name: Start an ephemeral SQL Server
+        if: env.EXTERNAL_DB != 'true'
+        uses: ./.github/actions/setup-sqlserver
+
+      - name: Code rollback - redeploy ${{ github.event.inputs.ref }}
+        if: env.MODE == 'redeploy'
+        env:
+          GIT_REF: rollback-to-${{ github.event.inputs.ref }}
+          GIT_SHA: ${{ github.event.inputs.ref }}
+        run: bash scripts/deploy.sh "$TARGET"
+
+      - name: Data rollback - restore from backup
+        if: env.MODE == 'restore'
+        run: bash scripts/rollback.sh "$TARGET" --yes
+
+      - name: Upload rollback logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rollback-${{ github.event.inputs.environment }}-${{ github.run_id }}
+          path: deploy_artifacts/
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Notify
+        if: always()
+        env:
+          RESULT: ${{ job.status }}
+        run: |
+          echo "Rollback result: $RESULT" >> "$GITHUB_STEP_SUMMARY"
+          [ -z "$SLACK_WEBHOOK_URL" ] && exit 0
+          text=":rewind: Rollback of *${TARGET}* (${MODE} ${ROLLBACK_REF}) by $GITHUB_ACTOR: $RESULT - $REASON"
+          payload=$(python3 -c 'import json,sys; print(json.dumps({"text": sys.argv[1]}))' "$text")
+          curl -fsS -m 10 -X POST -H 'Content-Type: application/json' -d "$payload" "$SLACK_WEBHOOK_URL" || true
