@@ -1,0 +1,166 @@
+# Local DataOps stack: SQL Server (AdventureWorks) + dbt + Airflow + Grafana.
+# All credentials come from .env (copy .env.example -> .env). Nothing secret is
+# stored in this file.
+
+x-dbt-env: &dbt-env
+  DBT_TARGET: ${DBT_TARGET:-dev}
+  DBT_SQLSERVER_HOST: ${DBT_SQLSERVER_HOST:-sqlserver}
+  DBT_SQLSERVER_PORT: ${DBT_SQLSERVER_PORT:-1433}
+  DBT_SQLSERVER_DATABASE: ${DBT_SQLSERVER_DATABASE:-AdventureWorks2014}
+  DBT_SOURCE_DATABASE: ${DBT_SOURCE_DATABASE:-AdventureWorks2014}
+  DBT_SQLSERVER_USER: ${DBT_SQLSERVER_USER:?set DBT_SQLSERVER_USER in .env}
+  DBT_SQLSERVER_PASSWORD: ${DBT_SQLSERVER_PASSWORD:?set DBT_SQLSERVER_PASSWORD in .env}
+  DBT_PROD_SQLSERVER_HOST: ${DBT_PROD_SQLSERVER_HOST:-}
+  DBT_PROD_SQLSERVER_DATABASE: ${DBT_PROD_SQLSERVER_DATABASE:-}
+  DBT_PROD_SQLSERVER_USER: ${DBT_PROD_SQLSERVER_USER:-}
+  DBT_PROD_SQLSERVER_PASSWORD: ${DBT_PROD_SQLSERVER_PASSWORD:-}
+
+x-airflow-common: &airflow-common
+  # Run as the host user on Linux (AIRFLOW_UID=$(id -u) in .env) so files in the
+  # bind-mounted logs/ and dbt/ folders stay owned by you. macOS: keep 50000.
+  user: "${AIRFLOW_UID:-50000}:0"
+  build:
+    context: ./airflow
+    dockerfile: Dockerfile
+  environment: &airflow-env
+    <<: *dbt-env
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?set AIRFLOW_FERNET_KEY in .env}
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "False"
+    DBT_PROFILES_DIR: /opt/airflow/dbt
+    DBT_PROJECT_DIR: /opt/airflow/dbt
+    FRESHNESS_ENFORCE: ${FRESHNESS_ENFORCE:-false}
+    SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+    AIRFLOW_ENV: ${DBT_TARGET:-dev}
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./airflow/logs:/opt/airflow/logs
+    - ./airflow/plugins:/opt/airflow/plugins
+    - ./airflow/tests:/opt/airflow/tests
+    - ./dbt:/opt/airflow/dbt
+  networks:
+    - dbt_airflow_network
+
+services:
+  sqlserver:
+    build:
+      context: ./sqlserver
+      dockerfile: Dockerfile
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: ${SQLSERVER_SA_PASSWORD:?set SQLSERVER_SA_PASSWORD in .env}
+      SA_PASSWORD: ${SQLSERVER_SA_PASSWORD}
+      MSSQL_PID: Express
+    ports:
+      - "1433:1433"
+    volumes:
+      - sqlserver_data:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1' -b -o /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks:
+      - dbt_airflow_network
+
+  postgres:
+    image: postgres:13
+    environment:
+      - POSTGRES_USER=airflow
+      - POSTGRES_PASSWORD=airflow
+      - POSTGRES_DB=airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      retries: 5
+    networks:
+      - dbt_airflow_network
+
+  airflow-webserver:
+    <<: *airflow-common
+    environment:
+      <<: *airflow-env
+      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?set AIRFLOW_ADMIN_PASSWORD in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    command:
+      - bash
+      - -c
+      - >-
+        airflow db migrate &&
+        (airflow users list | grep -qw "$${AIRFLOW_ADMIN_USER}" ||
+        airflow users create --username "$${AIRFLOW_ADMIN_USER}" --password "$${AIRFLOW_ADMIN_PASSWORD}"
+        --firstname Admin --lastname User --role Admin --email admin@example.com) &&
+        exec airflow webserver
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "-s", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  airflow-scheduler:
+    <<: *airflow-common
+    depends_on:
+      - airflow-webserver
+    command: airflow scheduler
+
+  dbt:
+    build:
+      context: ./dbt
+      dockerfile: Dockerfile
+    user: "${AIRFLOW_UID:-50000}:0"
+    environment:
+      <<: *dbt-env
+      DBT_PROFILES_DIR: /usr/app/dbt
+    depends_on:
+      - sqlserver
+    volumes:
+      - ./dbt:/usr/app/dbt
+      - ./scripts:/usr/app/scripts:ro
+      - ./deploy_artifacts:/usr/app/deploy_artifacts
+    ports:
+      - "8001:8001"  # dbt docs serve --host 0.0.0.0 --port 8001
+    command: tail -f /dev/null  # Keep container running
+    networks:
+      - dbt_airflow_network
+
+  # Bonus: pipeline monitoring dashboard (reads <env>audit.* tables)
+  grafana:
+    image: grafana/grafana-oss:10.4.2
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/dataops_pipeline.json
+      DBT_SQLSERVER_DATABASE: ${DBT_SQLSERVER_DATABASE:-AdventureWorks2014}
+      DBT_SQLSERVER_USER: ${DBT_SQLSERVER_USER}
+      DBT_SQLSERVER_PASSWORD: ${DBT_SQLSERVER_PASSWORD}
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - sqlserver
+    networks:
+      - dbt_airflow_network
+
+volumes:
+  sqlserver_data:
+  postgres_data:
+  grafana_data:
+
+networks:
+  dbt_airflow_network:
+    driver: bridge
