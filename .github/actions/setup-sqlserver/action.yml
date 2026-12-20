@@ -1,0 +1,59 @@
+name: Setup SQL Server with AdventureWorks
+description: >
+  Start a throw-away SQL Server 2019 container (same image as the local stack)
+  with a random SA password, restore AdventureWorks2014 and export the
+  DBT_SQLSERVER_* variables for the following steps. Requires setup-dbt first.
+
+inputs:
+  image:
+    description: SQL Server image
+    default: mcr.microsoft.com/mssql/server:2019-latest
+
+outputs:
+  container:
+    description: Name of the SQL Server container
+    value: mssql
+
+runs:
+  using: composite
+  steps:
+    - name: Start SQL Server
+      shell: bash
+      run: |
+        # Random password per run: nothing secret is stored in the repository.
+        password="Ci1!$(openssl rand -hex 16)"
+        echo "::add-mask::$password"
+        docker run -d --name mssql -p 1433:1433 \
+          -e ACCEPT_EULA=Y -e MSSQL_PID=Developer -e "MSSQL_SA_PASSWORD=$password" \
+          "${{ inputs.image }}"
+        {
+          echo "DBT_SQLSERVER_HOST=localhost"
+          echo "DBT_SQLSERVER_PORT=1433"
+          echo "DBT_SQLSERVER_DATABASE=AdventureWorks2014"
+          echo "DBT_SOURCE_DATABASE=AdventureWorks2014"
+          echo "DBT_SQLSERVER_USER=sa"
+          echo "DBT_SQLSERVER_PASSWORD=$password"
+        } >> "$GITHUB_ENV"
+
+    - name: Cache AdventureWorks backup
+      id: cache-bak
+      uses: actions/cache@v4
+      with:
+        path: .ci-cache/AdventureWorks2014.bak
+        key: adventureworks2014-bak-v1
+
+    - name: Download AdventureWorks backup
+      if: steps.cache-bak.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        mkdir -p .ci-cache
+        curl -fsSL --retry 3 -o .ci-cache/AdventureWorks2014.bak \
+          https://github.com/Microsoft/sql-server-samples/releases/download/adventureworks/AdventureWorks2014.bak
+
+    - name: Restore AdventureWorks2014
+      shell: bash
+      run: |
+        docker exec mssql mkdir -p /var/opt/mssql/backup
+        docker cp .ci-cache/AdventureWorks2014.bak mssql:/var/opt/mssql/backup/AdventureWorks2014.bak
+        python scripts/ci/restore_adventureworks.py \
+          --backup /var/opt/mssql/backup/AdventureWorks2014.bak --timeout 240
