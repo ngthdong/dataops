@@ -135,7 +135,7 @@ jobs:
 
       - name: Upload dbt artifacts and docs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dbt-ci-artifacts
           path: |
