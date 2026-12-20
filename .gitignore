@@ -1,0 +1,48 @@
+# Secrets - never commit
+.env
+.env.*
+!.env.example
+
+# dbt
+dbt/target/
+dbt/dbt_packages/
+dbt/logs/
+dbt/.user.yml
+logs/
+
+# Airflow
+airflow/logs/
+airflow/airflow.db
+airflow/unittests.cfg
+airflow/webserver_config.py
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Deployment artefacts produced by scripts/deploy.sh
+deploy_artifacts/
+
+# Database backups / large binaries
+*.bak
+*.mdf
+*.ldf
+
+# OS / editor
+.DS_Store
+__MACOSX/
+.idea/
+.vscode/*
+!.vscode/extensions.json
+mdpdf.log
+
+# Course lab guides: kept locally only (they contain the lab's default passwords)
+0. NEW_COMPUTER_SETUP.md
+1. README.md
+2. HANDS_ON_LAB_GUIDE.md
+3. DATAOPS_LAB_GUIDE.md
+docker_commands.md
