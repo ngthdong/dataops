@@ -1,0 +1,135 @@
+name: PR validation
+
+# Fast checks on the pull request itself (title, branch, size, conflicts).
+# Code quality and dbt tests run in ci.yml.
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+    branches: [develop, main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-validation-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-metadata:
+    name: Title, branch and description
+    runs-on: ubuntu-latest
+    steps:
+      - name: Conventional-commit title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9_./-]+\))?!?: .{5,}$'
+          if [[ ! "$TITLE" =~ $pattern ]]; then
+            echo "::error title=Invalid PR title::'$TITLE' must follow Conventional Commits, e.g. 'feat(gold): add territory sales mart'"
+            exit 1
+          fi
+          echo "PR title OK: $TITLE"
+
+      - name: Branch naming and target
+        env:
+          HEAD: ${{ github.head_ref }}
+          BASE: ${{ github.base_ref }}
+        run: |
+          if [[ "$BASE" == "main" ]]; then
+            # Only release and hotfix branches (or develop) may go to main.
+            [[ "$HEAD" == "develop" || "$HEAD" =~ ^(release|hotfix)/ ]] || {
+              echo "::error::Only develop, release/* or hotfix/* can be merged into main (got '$HEAD')"; exit 1; }
+          elif [[ ! "$HEAD" =~ ^(feature|fix|hotfix|release|docs|chore|ci|refactor|test|dependabot)/ ]]; then
+            echo "::error::Branch '$HEAD' must start with feature/, fix/, hotfix/, release/, docs/, chore/, ci/, refactor/ or test/"
+            exit 1
+          fi
+          echo "Branch OK: $HEAD -> $BASE"
+
+      - name: Description present
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if [ "$(printf '%s' "$BODY" | tr -d '[:space:]' | wc -c)" -lt 20 ]; then
+            echo "::warning::The PR description is (almost) empty - please fill in the template."
+          fi
+
+  pr-content:
+    name: File size, conflicts and secrets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Changed files
+        id: changed
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff --name-only --diff-filter=ACMR "$BASE_SHA"...HEAD > changed_files.txt
+          echo "count=$(wc -l < changed_files.txt)" >> "$GITHUB_OUTPUT"
+          cat changed_files.txt
+
+      - name: File size limit (1 MB)
+        run: |
+          status=0
+          while IFS= read -r file; do
+            [ -f "$file" ] || continue
+            size=$(stat -c %s "$file")
+            if [ "$size" -gt 1048576 ]; then
+              echo "::error file=$file::$file is $((size / 1024)) KB (limit 1024 KB). Use Git LFS or keep it out of the repo."
+              status=1
+            fi
+          done < changed_files.txt
+          exit $status
+
+      - name: Forbidden files (secrets, build output)
+        run: |
+          status=0
+          while IFS= read -r file; do
+            case "$file" in
+              .env | */.env | *.pem | *.key | *credentials*.json | dbt/target/* | dbt/logs/* | dbt/dbt_packages/* | *.bak)
+                echo "::error file=$file::$file must not be committed"
+                status=1 ;;
+            esac
+          done < changed_files.txt
+          exit $status
+
+      - name: Merge conflicts with the base branch
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git config user.name "ci" && git config user.email "ci@example.invalid"
+          git fetch --no-tags origin "$BASE_REF"
+          if ! git merge --no-commit --no-ff "origin/$BASE_REF" > /dev/null 2>&1; then
+            echo "::error::This branch has merge conflicts with $BASE_REF:"
+            git diff --name-only --diff-filter=U
+            git merge --abort || true
+            exit 1
+          fi
+          git merge --abort 2>/dev/null || true
+          echo "No merge conflicts with $BASE_REF"
+
+      - name: Leftover conflict markers
+        run: |
+          files=$(grep -v -E '\.(png|jpg|svg|bak)$' changed_files.txt || true)
+          [ -z "$files" ] && exit 0
+          # shellcheck disable=SC2086
+          if grep -nE '^(<<<<<<< |>>>>>>> |=======$)' $files 2>/dev/null; then
+            echo "::error::Conflict markers found in the files above"
+            exit 1
+          fi
+
+      - name: PR size
+        env:
+          COUNT: ${{ steps.changed.outputs.count }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          lines=$(git diff --shortstat "$BASE_SHA"...HEAD | awk '{print $4 + $6}')
+          echo "Changed files: $COUNT, changed lines: ${lines:-0}"
+          if [ "${lines:-0}" -gt 1000 ] || [ "$COUNT" -gt 40 ]; then
+            echo "::warning::Large PR ($COUNT files, $lines lines) - consider splitting it for easier review."
+          fi
