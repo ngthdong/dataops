@@ -37,7 +37,7 @@ jobs:
           dbt docs generate --target ci
           mkdir -p ../site
           cp target/index.html target/manifest.json target/catalog.json ../site/
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
