@@ -1,0 +1,18 @@
+# Provisioned SQL Server datasource. Credentials come from the container
+# environment (docker-compose.yml -> .env); nothing is stored in this file.
+apiVersion: 1
+datasources:
+  - name: AdventureWorks DWH
+    uid: adventureworks-mssql
+    type: mssql
+    access: proxy
+    url: sqlserver:1433
+    user: ${DBT_SQLSERVER_USER}
+    isDefault: true
+    jsonData:
+      database: ${DBT_SQLSERVER_DATABASE}
+      encrypt: "false"
+      maxOpenConns: 5
+    secureJsonData:
+      password: ${DBT_SQLSERVER_PASSWORD}
+    editable: false
