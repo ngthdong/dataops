@@ -125,7 +125,12 @@ jobs:
           DEPLOYMENT_ID: ${{ needs.prepare.outputs.deployment_id }}-baseline
         run: |
           previous=$(git rev-parse HEAD~1 2>/dev/null || true)
-          if [ -z "$previous" ]; then echo "No previous commit - skipping baseline"; exit 0; fi
+          # First release (or a parent without the pipeline): use the current
+          # commit as the baseline so backup/rollback still has real data.
+          if [ -z "$previous" ] || ! git cat-file -e "$previous:scripts/deploy.sh" 2>/dev/null; then
+            echo "Previous commit has no pipeline - using the current commit as baseline"
+            previous=$(git rev-parse HEAD)
+          fi
           git worktree add -f "$RUNNER_TEMP/baseline" "$previous"
           cp -r dbt/dbt_packages "$RUNNER_TEMP/baseline/dbt/" 2>/dev/null || true
           (cd "$RUNNER_TEMP/baseline" && \
