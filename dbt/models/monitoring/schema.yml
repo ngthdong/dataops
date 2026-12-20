@@ -1,0 +1,87 @@
+version: 2
+
+models:
+  - name: mon_pipeline_runs
+    description: One row per dbt invocation with node counts, failures and duration (from <env>audit.dbt_run_results).
+    columns:
+      - name: invocation_id
+        description: dbt invocation identifier.
+        data_tests: [unique, not_null]
+      - name: run_started_at
+        description: When the invocation started (UTC).
+      - name: run_logged_at
+        description: When the results were written.
+      - name: target_name
+        description: dbt target (dev, ci, prod).
+      - name: dbt_command
+        description: run, test, build, seed or snapshot.
+      - name: git_sha
+        description: Commit deployed (GIT_SHA), 'local' for manual runs.
+      - name: triggered_by
+        description: airflow, github-actions, deploy-script or manual.
+      - name: nodes_executed
+        description: Models/tests executed.
+      - name: nodes_succeeded
+        description: Nodes that succeeded or passed.
+      - name: nodes_warned
+        description: Nodes that warned.
+      - name: nodes_failed
+        description: Nodes that errored or failed.
+      - name: nodes_skipped
+        description: Nodes skipped because an upstream node failed.
+      - name: total_execution_time_s
+        description: Sum of node execution times in seconds.
+      - name: run_status
+        description: succeeded or failed.
+        data_tests:
+          - accepted_values: {values: ['succeeded', 'failed']}
+
+  - name: mon_pipeline_daily_health
+    description: Daily runs, success rate and failed nodes per environment.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns: [run_date, target_name]
+    columns:
+      - name: run_date
+        description: Day of the runs.
+      - name: target_name
+        description: dbt target.
+      - name: total_runs
+        description: Invocations that day.
+      - name: successful_runs
+        description: Invocations without failures.
+      - name: failed_runs
+        description: Invocations with at least one failure.
+      - name: success_rate_pct
+        description: successful_runs / total_runs * 100.
+        data_tests:
+          - dbt_utils.accepted_range: {min_value: 0, max_value: 100}
+      - name: failed_nodes
+        description: Failed models/tests that day.
+      - name: avg_execution_time_s
+        description: Average invocation duration.
+
+  - name: mon_deployment_history
+    description: One row per deployment with final status and duration (from <env>audit.deployment_history).
+    columns:
+      - name: deployment_id
+        description: Deployment identifier (GitHub run id or local timestamp).
+        data_tests: [unique, not_null]
+      - name: environment
+        description: Target environment.
+      - name: git_sha
+        description: Commit deployed.
+      - name: git_ref
+        description: Branch or tag deployed.
+      - name: triggered_by
+        description: Who/what triggered the deployment.
+      - name: started_at
+        description: First event time.
+      - name: finished_at
+        description: Last event time.
+      - name: duration_s
+        description: Deployment duration in seconds.
+      - name: final_status
+        description: success, failed, rolled_back or in_progress.
+        data_tests:
+          - accepted_values: {values: ['success', 'failed', 'rolled_back', 'in_progress']}
