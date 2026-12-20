@@ -1,0 +1,212 @@
+name: Deploy
+
+# Continuous deployment
+#   push to develop -> environment "development" (dbt target dev)
+#   push to main    -> environment "production"  (dbt target prod, with backup
+#                      and automatic rollback on failure)
+#   manual run      -> any environment, optional rollback drill / full refresh
+#
+# Database: if the repository/environment secret DBT_SQLSERVER_HOST is set the
+# deployment goes to that server (self-hosted or cloud SQL Server). Otherwise a
+# throw-away SQL Server with AdventureWorks2014 is started on the runner, which
+# exercises the complete deployment procedure end to end.
+
+on:
+  push:
+    branches: [develop, main]
+    paths-ignore: ["**.md", "docs/**", ".github/ISSUE_TEMPLATE/**"]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [development, production]
+        default: development
+      full_refresh:
+        description: Rebuild all tables from scratch
+        type: boolean
+        default: false
+      simulate_failure:
+        description: Rollback drill - inject a failing test after the run
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One deployment per environment at a time; never cancel a running deployment.
+concurrency:
+  group: deploy-${{ github.event.inputs.environment || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve environment
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.env.outputs.environment }}
+      target: ${{ steps.env.outputs.target }}
+      deployment_id: ${{ steps.env.outputs.deployment_id }}
+    steps:
+      - id: env
+        env:
+          INPUT_ENV: ${{ github.event.inputs.environment }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          environment="${INPUT_ENV:-}"
+          if [ -z "$environment" ]; then
+            if [ "$REF_NAME" = "main" ]; then environment=production; else environment=development; fi
+          fi
+          if [ "$environment" = "production" ]; then target=prod; else target=dev; fi
+          {
+            echo "environment=$environment"
+            echo "target=$target"
+            echo "deployment_id=gh-${{ github.run_id }}-${{ github.run_attempt }}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Deploying ${{ github.sha }} from $REF_NAME to $environment (dbt target $target)" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy to ${{ needs.prepare.outputs.environment }}
+    runs-on: ubuntu-latest
+    needs: prepare
+    timeout-minutes: 45
+    # GitHub "environments" give deployment history, protection rules
+    # (e.g. required reviewers for production) and environment secrets.
+    environment:
+      name: ${{ needs.prepare.outputs.environment }}
+    env:
+      TARGET: ${{ needs.prepare.outputs.target }}
+      DEPLOYMENT_ID: ${{ needs.prepare.outputs.deployment_id }}
+      GIT_SHA: ${{ github.sha }}
+      GIT_REF: ${{ github.ref_name }}
+      DBT_TRIGGERED_BY: github-actions
+      DBT_PROFILES_DIR: ${{ github.workspace }}/dbt
+      FULL_REFRESH: ${{ github.event.inputs.full_refresh || 'false' }}
+      SIMULATE_FAILURE: ${{ github.event.inputs.simulate_failure || 'false' }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+      EXTERNAL_DB: ${{ secrets.DBT_SQLSERVER_HOST != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - uses: ./.github/actions/setup-dbt
+
+      - name: Use the configured database server
+        if: env.EXTERNAL_DB == 'true'
+        env:
+          HOST: ${{ secrets.DBT_SQLSERVER_HOST }}
+          PORT: ${{ secrets.DBT_SQLSERVER_PORT }}
+          USER_: ${{ secrets.DBT_SQLSERVER_USER }}
+          PASSWORD: ${{ secrets.DBT_SQLSERVER_PASSWORD }}
+          DATABASE: ${{ secrets.DBT_SQLSERVER_DATABASE }}
+        run: |
+          echo "::add-mask::$PASSWORD"
+          {
+            echo "DBT_SQLSERVER_HOST=$HOST"
+            echo "DBT_SQLSERVER_PORT=${PORT:-1433}"
+            echo "DBT_SQLSERVER_USER=$USER_"
+            echo "DBT_SQLSERVER_PASSWORD=$PASSWORD"
+            echo "DBT_SQLSERVER_DATABASE=${DATABASE:-AdventureWorks2014}"
+          } >> "$GITHUB_ENV"
+
+      - name: Start an ephemeral SQL Server
+        if: env.EXTERNAL_DB != 'true'
+        uses: ./.github/actions/setup-sqlserver
+
+      - name: Baseline - deploy the previous commit (ephemeral production only)
+        # Gives the production deployment something real to back up and roll
+        # back to, exactly like a long-lived production database would.
+        if: env.EXTERNAL_DB != 'true' && env.TARGET == 'prod'
+        env:
+          BACKUP: "false"
+          SKIP_DOCS: "true"
+          SIMULATE_FAILURE: "false"
+          DEPLOYMENT_ID: ${{ needs.prepare.outputs.deployment_id }}-baseline
+        run: |
+          previous=$(git rev-parse HEAD~1 2>/dev/null || true)
+          if [ -z "$previous" ]; then echo "No previous commit - skipping baseline"; exit 0; fi
+          git worktree add -f "$RUNNER_TEMP/baseline" "$previous"
+          cp -r dbt/dbt_packages "$RUNNER_TEMP/baseline/dbt/" 2>/dev/null || true
+          (cd "$RUNNER_TEMP/baseline" && \
+            GIT_SHA="$previous" ARTIFACT_DIR="$GITHUB_WORKSPACE/deploy_artifacts/baseline" \
+            DBT_PROFILES_DIR="$RUNNER_TEMP/baseline/dbt" bash scripts/deploy.sh "$TARGET") \
+            || echo "::warning::Baseline deployment of $previous failed - continuing without it"
+
+      - name: Deploy (validate -> backup -> run -> test -> health check -> docs)
+        id: deploy
+        run: bash scripts/deploy.sh "$TARGET"
+
+      - name: Deployment history (audit table)
+        if: always()
+        working-directory: dbt
+        run: |
+          python - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import os, sys
+          sys.path.insert(0, os.path.join(os.environ["GITHUB_WORKSPACE"], "scripts"))
+          from dbconn import connect, schema_prefix
+          target = os.environ["TARGET"]
+          try:
+              with connect(target) as conn:
+                  rows = conn.cursor().execute(
+                      f"SELECT TOP 10 deployment_id, status, git_sha, logged_at, details "
+                      f"FROM {schema_prefix(target)}audit.deployment_history ORDER BY id DESC"
+                  ).fetchall()
+          except Exception as exc:  # the database may be unreachable after a failure
+              print(f"_deployment history unavailable: {exc}_")
+              sys.exit(0)
+          print("\n### Deployment history\n\n| Deployment | Status | Commit | Recorded at | Details |\n|---|---|---|---|---|")
+          for r in rows:
+              print(f"| {r[0]} | {r[1]} | {(r[2] or '')[:7]} | {r[3]:%Y-%m-%d %H:%M:%S} | {r[4] or ''} |")
+          PY
+
+      - name: Upload deployment logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-${{ needs.prepare.outputs.environment }}-${{ needs.prepare.outputs.deployment_id }}
+          path: deploy_artifacts/
+          retention-days: 30
+
+  notify:
+    name: Notify
+    runs-on: ubuntu-latest
+    needs: [prepare, deploy]
+    if: always()
+    permissions:
+      contents: write   # commit comments
+    steps:
+      - name: Slack notification
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          RESULT: ${{ needs.deploy.result }}
+          ENVIRONMENT: ${{ needs.prepare.outputs.environment }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "SLACK_WEBHOOK_URL secret not set - notification skipped (result: $RESULT)"; exit 0
+          fi
+          icon=$([ "$RESULT" = success ] && echo ":white_check_mark:" || echo ":rotating_light:")
+          text="$icon Deployment to *$ENVIRONMENT* $RESULT - ${GITHUB_SHA::7} by $GITHUB_ACTOR (<$RUN_URL|run>)"
+          payload=$(python3 -c 'import json,sys; print(json.dumps({"text": sys.argv[1]}))' "$text")
+          curl -fsS -m 10 -X POST -H 'Content-Type: application/json' -d "$payload" "$SLACK_WEBHOOK_URL"
+
+      - name: Comment on the commit
+        if: github.event_name == 'push'
+        uses: actions/github-script@v7
+        env:
+          RESULT: ${{ needs.deploy.result }}
+          ENVIRONMENT: ${{ needs.prepare.outputs.environment }}
+        with:
+          script: |
+            const ok = process.env.RESULT === 'success';
+            const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            await github.rest.repos.createCommitComment({
+              ...context.repo,
+              commit_sha: context.sha,
+              body: `${ok ? '✅' : '❌'} Deployment to **${process.env.ENVIRONMENT}**: ${process.env.RESULT} ([logs](${url}))`,
+            });
+
+      - name: Fail if the deployment failed
+        if: needs.deploy.result != 'success'
+        run: exit 1

@@ -1,0 +1,71 @@
+name: 'dbt_sqlserver_project'
+version: '1.1.0'
+config-version: 2
+require-dbt-version: [">=1.8.0", "<1.11.0"]
+
+profile: 'dbt_airflow_project'
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+target-path: "target"
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+# ---------------------------------------------------------------------------
+# Observability: every run/test/build writes its node results to the
+# <env>audit.dbt_run_results table (see macros/audit.sql). Airflow, CI/CD and
+# the Grafana dashboard read this table.
+# ---------------------------------------------------------------------------
+on-run-start:
+  - "{{ create_audit_tables() }}"
+on-run-end:
+  - "{{ log_run_results(results) }}"
+
+dispatch:
+  # Use the T-SQL overrides in macros/dbt_utils_sqlserver.sql before dbt_utils' defaults
+  - macro_namespace: dbt_utils
+    search_order: ['dbt_sqlserver_project', 'dbt_utils']
+
+vars:
+  # Thresholds used by business-logic tests (see models/*/schema.yml)
+  min_valid_order_date: '2011-01-01'
+  high_value_customer_threshold: 10000
+  medium_value_customer_threshold: 5000
+
+models:
+  dbt_sqlserver_project:
+    +persist_docs:
+      relation: false
+      columns: false
+    bronze:
+      # 1:1 with source tables, renamed + cleaned. Cheap views, always fresh.
+      +materialized: view
+      +schema: bronze
+      +tags: ['bronze']
+    silver:
+      # Conformed, joined business entities. Tables by default (re-used a lot).
+      +materialized: table
+      +schema: silver
+      +tags: ['silver']
+    gold:
+      # Analytics marts. Tables with a clustered columnstore index
+      # (dbt-sqlserver default) for fast aggregate queries.
+      +materialized: table
+      +schema: gold
+      +tags: ['gold']
+    monitoring:
+      +materialized: view
+      +schema: monitoring
+      +tags: ['monitoring']
+
+data_tests:
+  dbt_sqlserver_project:
+    +severity: error
+    # Keep failing rows in <env>dbt_test__audit.* for debugging
+    +store_failures: false

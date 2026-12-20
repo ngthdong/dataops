@@ -1,0 +1,24 @@
+version: 2
+
+# Documentation for the singular (custom SQL) tests in this folder.
+# Each test returns the rows that break a rule; 0 rows = pass.
+
+data_tests:
+  - name: assert_lifetime_value_is_positive
+    description: Every customer in slvr_customer_metrics has a lifetime value > 0.
+  - name: assert_order_dates_not_in_future
+    description: No order in brnz_orders is dated after today.
+  - name: assert_orders_have_valid_customer
+    description: Referential integrity - every order belongs to an existing customer.
+  - name: assert_order_subtotal_matches_lines
+    description: Each order's subtotal equals the sum of its line totals (header/detail consistency).
+  - name: assert_order_dates_are_sequential
+    description: Due and ship dates are never before the order date.
+  - name: assert_running_total_is_monotonic
+    description: The running revenue total in gld_sale_summary_mart never decreases.
+  - name: assert_customer_segment_matches_thresholds
+    description: Customer value segments in gld_customer_analytics match the configured thresholds.
+  - name: assert_deployment_drill
+    description: >
+      Fails only when the deployment drill flag simulate_deployment_failure is
+      set, so the automatic rollback path can be demonstrated safely.

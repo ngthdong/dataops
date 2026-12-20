@@ -1,0 +1,36 @@
+name: Deployment metrics
+
+# Deployment monitoring: success rate, duration and MTTR per environment,
+# computed from the history of the Deploy workflow. Runs after every
+# deployment and weekly; the report is in the job summary and as an artifact.
+
+on:
+  workflow_run:
+    workflows: [Deploy]
+    types: [completed]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  metrics:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compute deployment metrics
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python scripts/deployment_metrics.py --workflow deploy.yml --output deployment-metrics.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deployment-metrics
+          path: deployment-metrics.md
+          retention-days: 90
