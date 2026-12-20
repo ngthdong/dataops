@@ -1,0 +1,10 @@
+# Installed on top of apache/airflow:2.7.1-python3.9 (see Dockerfile).
+# dbt is pinned to the same version as the dbt container and CI (dbt/requirements.txt).
+apache-airflow==2.7.1
+apache-airflow-providers-microsoft-mssql==3.5.0
+apache-airflow-providers-postgres==5.6.0
+psycopg2-binary==2.9.9
+dbt-core==1.8.7
+dbt-sqlserver==1.8.7
+# DAG integrity tests (airflow/tests) run inside the image
+pytest==7.4.4
