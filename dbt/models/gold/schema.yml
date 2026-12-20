@@ -1,0 +1,271 @@
+version: 2
+
+# Gold layer: analysis-ready marts. Materialised as tables with a clustered
+# columnstore index (dbt-sqlserver default) so BI aggregate queries scan only
+# the columns they need. Each mart reconciles back to silver.
+
+models:
+  - name: gld_customer_metrics
+    description: "Customer 360 mart: one row per customer (including customers without orders) with order KPIs."
+    data_tests:
+      - dbt_utils.equal_rowcount:
+          compare_model: ref('slvr_customers')
+      - reconcile_sum:
+          column_name: total_revenue
+          compare_model: ref('slvr_sales_orders')
+          compare_column: line_total
+    columns:
+      - name: customer_id
+        description: Unique customer identifier.
+        data_tests:
+          - unique
+          - not_null
+          - relationships: {to: ref('slvr_customers'), field: customer_id}
+      - name: full_name
+        description: Customer name.
+      - name: customer_type
+        description: Individual or Store.
+        data_tests:
+          - accepted_values: {values: ['Individual', 'Store']}
+      - name: territory_id
+        description: Territory of the customer.
+      - name: territory_name
+        description: Territory name.
+      - name: total_orders
+        description: Number of orders placed (0 when none).
+        data_tests:
+          - not_null
+          - positive_value: {allow_zero: true}
+      - name: total_revenue
+        description: Sum of order line totals (0 when none).
+        data_tests:
+          - not_null
+          - positive_value: {allow_zero: true}
+      - name: avg_order_value
+        description: total_revenue / total_orders.
+        data_tests:
+          - positive_value: {allow_zero: true}
+      - name: total_items_purchased
+        description: Units bought.
+      - name: first_order_date
+        description: First order date (NULL when no orders).
+      - name: last_order_date
+        description: Latest order date (NULL when no orders).
+        data_tests: [not_in_future]
+      - name: orders_with_discount
+        description: Orders containing at least one discounted line.
+
+  - name: gld_customer_analytics
+    description: "Customer segmentation mart: value segment and loyalty type for every customer with orders."
+    data_tests:
+      - dbt_utils.equal_rowcount:
+          compare_model: ref('slvr_customer_metrics')
+    columns:
+      - name: customer_id
+        description: Unique customer identifier.
+        data_tests: [unique, not_null]
+      - name: full_name
+        description: Customer name.
+      - name: account_type
+        description: Individual or Store.
+      - name: territory_id
+        description: Territory of the customer.
+      - name: territory_name
+        description: Territory name.
+      - name: total_orders
+        description: Number of orders.
+        data_tests: [positive_value]
+      - name: lifetime_value
+        description: Sum of order totals (incl. tax and freight).
+        data_tests: [not_null, positive_value]
+      - name: avg_order_value
+        description: Average order total.
+      - name: first_order_date
+        description: First order date.
+      - name: last_order_date
+        description: Latest order date.
+      - name: customer_tenure_days
+        description: Days between first and last order.
+      - name: customer_segment
+        description: "High Value (>= high_value_customer_threshold), Medium Value (>= medium threshold), Low Value."
+        data_tests:
+          - not_null
+          - accepted_values: {values: ['High Value', 'Medium Value', 'Low Value']}
+      - name: customer_type
+        description: "Loyal (tenure >= 365 days), Regular (>= 180), New."
+        data_tests:
+          - not_null
+          - accepted_values: {values: ['Loyal', 'Regular', 'New']}
+
+  - name: gld_product_analytics
+    description: "Product ranking mart: every product with sales totals and a performance tier."
+    data_tests:
+      - dbt_utils.equal_rowcount:
+          compare_model: ref('slvr_products')
+    columns:
+      - name: product_id
+        description: Unique product identifier.
+        data_tests: [unique, not_null]
+      - name: product_name
+        description: Product name.
+      - name: product_number
+        description: Product code.
+      - name: category_name
+        description: Product category.
+      - name: subcategory_name
+        description: Product subcategory.
+      - name: color
+        description: Colour.
+      - name: list_price
+        description: List price.
+      - name: is_active
+        description: 1 when the product is still sold.
+      - name: times_ordered
+        description: Orders containing the product.
+      - name: total_quantity_sold
+        description: Units sold.
+      - name: total_revenue
+        description: Revenue (0 when never sold).
+        data_tests:
+          - not_null
+          - positive_value: {allow_zero: true}
+      - name: avg_selling_price
+        description: Average unit price charged.
+      - name: product_performance
+        description: "Top Seller (>= 100k), Good Seller (>= 50k), Low Seller (> 0), No Sales."
+        data_tests:
+          - not_null
+          - accepted_values: {values: ['Top Seller', 'Good Seller', 'Low Seller', 'No Sales']}
+
+  - name: gld_product_performance
+    description: "Product profitability mart: revenue, profit and margin per product."
+    data_tests:
+      - reconcile_sum:
+          column_name: total_revenue
+          compare_model: ref('slvr_sales_orders')
+          compare_column: line_total
+    columns:
+      - name: product_id
+        description: Unique product identifier.
+        data_tests: [unique, not_null]
+      - name: product_name
+        description: Product name.
+      - name: category_name
+        description: Product category.
+      - name: subcategory_name
+        description: Product subcategory.
+      - name: color
+        description: Colour.
+      - name: list_price
+        description: List price.
+      - name: standard_cost
+        description: Standard cost.
+      - name: total_orders
+        description: Orders containing the product.
+      - name: total_quantity_sold
+        description: Units sold.
+      - name: total_revenue
+        description: Total revenue generated by the product.
+        data_tests: [not_null]
+      - name: avg_selling_price
+        description: Average unit price charged.
+      - name: total_profit
+        description: total_revenue - units sold * standard_cost.
+      - name: profit_margin_pct
+        description: Profit margin percentage (0 when no revenue).
+        data_tests:
+          - dbt_utils.accepted_range: {min_value: -100, max_value: 100}
+
+  - name: gld_sales_summary
+    description: "Daily sales KPI mart: orders, customers, revenue and channel split per day."
+    data_tests:
+      - reconcile_sum:
+          column_name: total_revenue
+          compare_model: ref('slvr_sales_orders')
+          compare_column: line_total
+      - dbt_utils.expression_is_true:
+          expression: "online_orders + offline_orders = total_orders"
+    columns:
+      - name: order_date
+        description: Date of orders (one row per day).
+        data_tests: [unique, not_null, not_in_future]
+      - name: total_orders
+        description: Distinct orders that day.
+        data_tests: [positive_value]
+      - name: unique_customers
+        description: Distinct customers who ordered that day.
+        data_tests: [positive_value]
+      - name: total_items_sold
+        description: Units sold that day.
+      - name: total_revenue
+        description: Total revenue for the day.
+        data_tests: [not_null, positive_value]
+      - name: avg_order_value
+        description: total_revenue / total_orders.
+      - name: online_orders
+        description: Distinct online orders.
+      - name: offline_orders
+        description: Distinct offline (sales person) orders.
+      - name: discounted_revenue
+        description: Revenue from discounted lines.
+
+  - name: gld_sale_summary_mart
+    description: "Sales summary mart: daily revenue, running total and year-over-year growth."
+    data_tests:
+      - reconcile_sum:
+          column_name: daily_revenue
+          compare_model: ref('slvr_sales_orders')
+          compare_column: line_total
+    columns:
+      - name: order_date
+        description: Date of orders (one row per day).
+        data_tests: [unique, not_null]
+      - name: daily_revenue
+        description: Sum of order line totals for the day.
+        data_tests: [not_null, positive_value]
+      - name: daily_orders
+        description: Number of distinct orders placed that day.
+        data_tests: [not_null, positive_value]
+      - name: running_total_revenue
+        description: Cumulative revenue from the first order date up to this date.
+        data_tests: [not_null, positive_value]
+      - name: yoy_growth_pct
+        description: Percent change in daily revenue vs the same date one year earlier (NULL when no sales that day last year).
+
+  - name: gld_territory_sales
+    description: "Monthly sales by territory and product category for regional reporting."
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns: [order_month, territory_id, category_name]
+      - reconcile_sum:
+          column_name: total_revenue
+          compare_model: ref('slvr_sales_orders')
+          compare_column: line_total
+    columns:
+      - name: order_month
+        description: First day of the order month.
+        data_tests: [not_null, not_in_future]
+      - name: territory_id
+        description: Territory of the orders.
+        data_tests:
+          - not_null
+          - relationships: {to: ref('slvr_territory_performance'), field: territory_id}
+      - name: territory_name
+        description: Territory name.
+      - name: territory_group
+        description: North America, Europe or Pacific.
+      - name: category_name
+        description: Product category.
+        data_tests: [not_null]
+      - name: total_orders
+        description: Distinct orders.
+        data_tests: [positive_value]
+      - name: unique_customers
+        description: Distinct customers.
+      - name: total_quantity
+        description: Units sold.
+      - name: total_revenue
+        description: Revenue (order line totals).
+        data_tests: [not_null, positive_value]
+      - name: total_discount
+        description: Discount granted.
