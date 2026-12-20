@@ -1,0 +1,8 @@
+dbt/target/
+dbt/dbt_packages/
+dbt/logs/
+# deprecated models kept for history (disabled, not built)
+dbt/models/bronze/brnz_example.sql
+dbt/models/bronze/brnz_sales_orders.sql
+# macros generate T-SQL dynamically; linted through the models that use them
+dbt/macros/
