@@ -1,0 +1,53 @@
+version: 2
+
+exposures:
+  - name: sales_performance_dashboard
+    label: Sales Performance Dashboard
+    type: dashboard
+    maturity: medium
+    description: BI dashboard with daily revenue, YoY growth and regional sales.
+    depends_on:
+      - ref('gld_sale_summary_mart')
+      - ref('gld_sales_summary')
+      - ref('gld_territory_sales')
+    owner:
+      name: Data Engineering Team
+      email: data-team@example.com
+
+  - name: customer_segmentation_analysis
+    label: Customer Segmentation Analysis
+    type: analysis
+    maturity: medium
+    description: Marketing analysis of customer value segments and loyalty.
+    depends_on:
+      - ref('gld_customer_analytics')
+      - ref('gld_customer_metrics')
+    owner:
+      name: Data Engineering Team
+      email: data-team@example.com
+
+  - name: product_profitability_report
+    label: Product Profitability Report
+    type: analysis
+    maturity: medium
+    description: Product ranking and margin report for merchandising.
+    depends_on:
+      - ref('gld_product_performance')
+      - ref('gld_product_analytics')
+    owner:
+      name: Data Engineering Team
+      email: data-team@example.com
+
+  - name: pipeline_monitoring_dashboard
+    label: Pipeline Monitoring (Grafana)
+    type: dashboard
+    maturity: high
+    url: http://localhost:3000
+    description: Grafana dashboard tracking dbt run success rate, failures and deployments.
+    depends_on:
+      - ref('mon_pipeline_runs')
+      - ref('mon_pipeline_daily_health')
+      - ref('mon_deployment_history')
+    owner:
+      name: DataOps Team
+      email: dataops@example.com
