@@ -1,0 +1,208 @@
+name: CI
+
+# Continuous integration: every pull request to develop/main (and every push
+# to a feature branch) is linted, compiled and fully tested against a
+# throw-away SQL Server with AdventureWorks2014.
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: ["feature/**", "fix/**", "hotfix/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DBT_PROFILES_DIR: ${{ github.workspace }}/dbt
+  DBT_TARGET: ci
+  DBT_TRIGGERED_BY: github-actions
+  GIT_SHA: ${{ github.sha }}
+
+jobs:
+  lint-python:
+    name: Lint Python (black, flake8)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install black==24.4.2 flake8==7.0.0
+      - name: black
+        run: black --check --diff airflow/dags airflow/plugins airflow/tests scripts monitoring/grafana
+      - name: flake8
+        run: flake8 airflow/dags airflow/plugins airflow/tests scripts monitoring/grafana
+
+  lint-sql:
+    name: Lint SQL (sqlfluff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install sqlfluff==3.0.7
+      - name: sqlfluff lint
+        run: sqlfluff lint dbt/models dbt/tests --format github-annotation-native
+
+  lint-yaml:
+    name: Lint YAML (yamllint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install yamllint==1.35.1
+      - run: yamllint -c .yamllint.yml -f github .github docker-compose.yml dbt .pre-commit-config.yaml
+
+  dbt-parse:
+    name: dbt parse (no database)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-dbt
+      - name: dbt parse
+        working-directory: dbt
+        env:
+          DBT_SQLSERVER_USER: placeholder
+          DBT_SQLSERVER_PASSWORD: placeholder
+        run: dbt parse && dbt ls --resource-type model --output name | sort
+
+  dbt-build-test:
+    name: dbt compile, build & test (SQL Server)
+    runs-on: ubuntu-latest
+    needs: [dbt-parse]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-dbt
+      - uses: ./.github/actions/setup-sqlserver
+
+      - name: dbt debug
+        working-directory: dbt
+        run: dbt debug --connection
+
+      - name: dbt compile
+        working-directory: dbt
+        run: dbt compile
+
+      - name: dbt build (models + all tests)
+        working-directory: dbt
+        run: dbt build --fail-fast
+
+      - name: Rollback macros smoke test (backup -> restore)
+        working-directory: dbt
+        run: |
+          dbt run-operation backup_layers
+          dbt run-operation restore_layers
+          dbt test --select tag:gold
+
+      - name: Source freshness (report only - static sample data)
+        working-directory: dbt
+        continue-on-error: true
+        run: dbt source freshness
+
+      - name: Post-build health check
+        run: >
+          python scripts/health_check.py --target ci
+          --json health.json --markdown health.md
+
+      - name: Generate documentation
+        working-directory: dbt
+        run: dbt docs generate
+
+      - name: Test results summary
+        if: always()
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, collections, pathlib
+          path = pathlib.Path("dbt/target/run_results.json")
+          if path.exists():
+              results = json.loads(path.read_text())["results"]
+              counts = collections.Counter(r["status"] for r in results)
+              print("### dbt results\n\n| Status | Count |\n|---|---|")
+              for status, count in sorted(counts.items()):
+                  print(f"| {status} | {count} |")
+          PY
+          if [ -f health.md ]; then cat health.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Upload dbt artifacts and docs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbt-ci-artifacts
+          path: |
+            dbt/target/manifest.json
+            dbt/target/run_results.json
+            dbt/target/catalog.json
+            dbt/target/index.html
+            dbt/target/sources.json
+            dbt/logs/dbt.log
+            health.json
+          retention-days: 14
+
+  airflow-dag-tests:
+    name: Airflow DAG integrity tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: airflow/requirements.txt
+      - name: Install Airflow 2.7.1 (official constraints)
+        run: |
+          pip install "apache-airflow==2.7.1" pytest==7.4.4 \
+            --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.7.1/constraints-3.11.txt"
+      - name: Run DAG and alerting tests
+        env:
+          AIRFLOW_HOME: ${{ runner.temp }}/airflow
+        run: |
+          airflow db migrate > /dev/null
+          pytest -q airflow/tests scripts/tests
+
+  ci-summary:
+    name: CI summary
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [lint-python, lint-sql, lint-yaml, dbt-parse, dbt-build-test, airflow-dag-tests]
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Summarise and comment on the pull request
+        uses: actions/github-script@v7
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        with:
+          script: |
+            const results = JSON.parse(process.env.RESULTS);
+            const icon = (r) => ({ success: '✅', failure: '❌', cancelled: '⚪', skipped: '⏭️' }[r] || r);
+            const rows = Object.entries(results).map(([job, r]) => `| ${job} | ${icon(r.result)} ${r.result} |`);
+            const ok = Object.values(results).every((r) => r.result === 'success');
+            const body = [
+              `## ${ok ? '✅ CI passed' : '❌ CI failed'} for ${context.sha.substring(0, 7)}`,
+              '', '| Check | Result |', '|---|---|', ...rows, '',
+              `[Workflow run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`,
+            ].join('\n');
+            await core.summary.addRaw(body).write();
+            if (context.eventName === 'pull_request') {
+              const marker = '<!-- ci-summary -->';
+              const { data: comments } = await github.rest.issues.listComments({
+                ...context.repo, issue_number: context.issue.number });
+              const existing = comments.find((c) => c.body.includes(marker));
+              const params = { ...context.repo, body: `${marker}\n${body}` };
+              if (existing) {
+                await github.rest.issues.updateComment({ ...params, comment_id: existing.id });
+              } else {
+                await github.rest.issues.createComment({ ...params, issue_number: context.issue.number });
+              }
+            }
+            if (!ok) core.setFailed('One or more CI checks failed');
