@@ -1,0 +1,325 @@
+version: 2
+
+# Silver layer: conformed business entities and per-entity metrics.
+# Joins bronze models and applies business rules (labels, flags, derived
+# measures). Reconciliation tests guarantee no rows are lost or duplicated.
+
+models:
+  - name: slvr_customers
+    description: >
+      Conformed customer entity: brnz_customers + brnz_persons + brnz_territories.
+      Adds customer type (Individual/Store), display name and marketing flag.
+    data_tests:
+      - dbt_utils.equal_rowcount:
+          compare_model: ref('brnz_customers')
+    columns:
+      - name: customer_id
+        description: Unique customer identifier.
+        data_tests: [unique, not_null]
+      - name: account_number
+        description: Business account number.
+        data_tests: [unique, not_null]
+      - name: person_id
+        description: Person behind an individual customer.
+      - name: store_id
+        description: Store behind a reseller customer.
+      - name: customer_type
+        description: "'Store' when the customer is a reseller, otherwise 'Individual'."
+        data_tests:
+          - not_null
+          - accepted_values: {values: ['Individual', 'Store']}
+      - name: first_name
+        description: First name, 'Unknown' when the customer has no person record.
+        data_tests: [not_null]
+      - name: last_name
+        description: Last name, 'Unknown' when the customer has no person record.
+        data_tests: [not_null]
+      - name: full_name
+        description: First and last name, 'Unknown' when the customer has no person record.
+        data_tests: [not_null]
+      - name: email_promotion
+        description: Raw marketing preference (0, 1, 2).
+      - name: accepts_email_marketing
+        description: 1 when the customer accepts any marketing e-mail.
+        data_tests:
+          - accepted_values: {values: [0, 1], quote: false}
+      - name: territory_id
+        description: Territory of the customer.
+        data_tests:
+          - not_null
+          - relationships: {to: ref('brnz_territories'), field: territory_id}
+      - name: territory_name
+        description: Territory name.
+        data_tests: [not_null]
+      - name: country_region_code
+        description: Country/region of the territory.
+      - name: territory_group
+        description: Geographic group of the territory.
+      - name: last_modified_date
+        description: Last change of the customer record.
+
+  - name: slvr_sales_orders
+    description: >
+      Order-line grain sales fact: brnz_orders joined with brnz_order_details.
+      Lines with a non-positive quantity or negative price are excluded.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns: [sales_order_id, order_detail_id]
+      - reconcile_sum:
+          column_name: line_total
+          compare_model: ref('brnz_order_details')
+          compare_column: line_total
+          tolerance: 0.01
+      - dbt_utils.expression_is_true:
+          expression: "abs(gross_amount - discount_amount - line_total) < 0.01"
+    columns:
+      - name: sales_order_id
+        description: Sales order identifier.
+        data_tests:
+          - not_null
+          - relationships: {to: ref('brnz_orders'), field: order_id}
+      - name: order_detail_id
+        description: Order line identifier (primary key).
+        data_tests: [unique, not_null]
+      - name: sales_order_number
+        description: Human-readable order number.
+        data_tests: [not_null]
+      - name: purchase_order_number
+        description: Customer purchase order reference.
+      - name: order_date
+        description: Date the order was placed.
+        data_tests:
+          - not_null
+          - not_in_future
+          - date_in_range: {min_date: "{{ var('min_valid_order_date') }}"}
+      - name: due_date
+        description: Date the order is due.
+      - name: ship_date
+        description: Date the order was shipped.
+      - name: status
+        description: Numeric order status (1-6).
+        data_tests:
+          - accepted_values: {values: [1, 2, 3, 4, 5, 6], quote: false}
+      - name: status_description
+        description: Readable order status.
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['In Process', 'Approved', 'Backordered', 'Rejected', 'Shipped', 'Cancelled']
+      - name: order_channel
+        description: "'Online' when ordered on the web site, otherwise 'Offline' (sales person)."
+        data_tests:
+          - not_null
+          - accepted_values: {values: ['Online', 'Offline']}
+      - name: customer_id
+        description: Customer who placed the order.
+        data_tests:
+          - not_null
+          - relationships: {to: ref('slvr_customers'), field: customer_id}
+      - name: sales_person_id
+        description: Sales person (NULL for online orders).
+      - name: territory_id
+        description: Territory of the order.
+      - name: territory_name
+        description: Territory name of the order.
+      - name: territory_group
+        description: Geographic group of the order territory.
+      - name: product_id
+        description: Product sold.
+        data_tests:
+          - not_null
+          - relationships: {to: ref('slvr_products'), field: product_id}
+      - name: special_offer_id
+        description: Promotion applied to the line.
+      - name: order_qty
+        description: Units ordered.
+        data_tests: [not_null, positive_value]
+      - name: unit_price
+        description: Price of one unit.
+        data_tests:
+          - positive_value: {allow_zero: true}
+      - name: unit_price_discount
+        description: Discount fraction (0 - 1).
+      - name: line_total
+        description: Net line amount.
+        data_tests:
+          - not_null
+          - positive_value: {allow_zero: true}
+      - name: gross_amount
+        description: unit_price * order_qty, before discount.
+        data_tests:
+          - positive_value: {allow_zero: true}
+      - name: discount_amount
+        description: gross_amount - line_total.
+        data_tests:
+          - positive_value: {allow_zero: true}
+      - name: effective_unit_price
+        description: line_total / order_qty.
+      - name: has_discount
+        description: 1 when a discount was applied to the line.
+        data_tests:
+          - accepted_values: {values: [0, 1], quote: false}
+      - name: days_to_ship
+        description: Days between order and shipment (NULL when not shipped).
+        data_tests:
+          - dbt_utils.accepted_range: {min_value: 0, max_value: 60}
+
+  - name: slvr_products
+    description: >
+      Conformed product entity: brnz_products + brnz_product_subcategories +
+      brnz_product_categories, with unit margin and an active flag.
+    data_tests:
+      - dbt_utils.equal_rowcount:
+          compare_model: ref('brnz_products')
+    columns:
+      - name: product_id
+        description: Unique product identifier.
+        data_tests: [unique, not_null]
+      - name: product_name
+        description: Product name.
+        data_tests: [not_null]
+      - name: product_number
+        description: Product code.
+        data_tests: [unique, not_null]
+      - name: color
+        description: Colour, 'N/A' when not applicable.
+        data_tests: [not_null]
+      - name: standard_cost
+        description: Standard cost.
+        data_tests:
+          - positive_value: {allow_zero: true}
+      - name: list_price
+        description: Product list price.
+        data_tests:
+          - not_null
+          - positive_value: {allow_zero: true}
+      - name: unit_margin
+        description: list_price - standard_cost.
+      - name: size
+        description: Size, 'N/A' when not applicable.
+      - name: weight
+        description: Weight, 0 when unknown.
+      - name: product_line
+        description: R, M, T, S or NULL.
+      - name: product_class
+        description: H, M, L or NULL.
+      - name: product_style
+        description: W, M, U or NULL.
+      - name: subcategory_id
+        description: Subcategory of the product.
+      - name: subcategory_name
+        description: Subcategory name, 'Uncategorized' when none.
+        data_tests: [not_null]
+      - name: category_id
+        description: Category of the product.
+        data_tests:
+          - relationships: {to: ref('brnz_product_categories'), field: category_id}
+      - name: category_name
+        description: Category name, 'Uncategorized' when none.
+        data_tests:
+          - not_null
+          - accepted_values: {values: ['Bikes', 'Components', 'Clothing', 'Accessories', 'Uncategorized']}
+      - name: sell_start_date
+        description: Date the product went on sale.
+      - name: sell_end_date
+        description: Date the product stopped being sold.
+      - name: discontinued_date
+        description: Date the product was discontinued.
+      - name: is_active
+        description: 1 when the product is still sold (no sell end or discontinued date).
+        data_tests:
+          - accepted_values: {values: [0, 1], quote: false}
+      - name: last_modified_date
+        description: Last change of the product record.
+
+  - name: slvr_customer_metrics
+    description: Per-customer order behaviour computed from order headers (one row per customer with orders).
+    data_tests:
+      - reconcile_sum:
+          column_name: lifetime_value
+          compare_model: ref('brnz_orders')
+          compare_column: total_amount
+    columns:
+      - name: customer_id
+        description: Customer identifier.
+        data_tests:
+          - unique
+          - not_null
+          - relationships: {to: ref('slvr_customers'), field: customer_id}
+      - name: total_orders
+        description: Number of orders placed.
+        data_tests: [not_null, positive_value]
+      - name: lifetime_value
+        description: Sum of order totals (incl. tax and freight).
+        data_tests: [not_null, positive_value]
+      - name: avg_order_value
+        description: Average order total.
+        data_tests: [positive_value]
+      - name: first_order_date
+        description: Date of the first order.
+        data_tests: [not_null]
+      - name: last_order_date
+        description: Date of the most recent order.
+        data_tests: [not_null, not_in_future]
+      - name: customer_tenure_days
+        description: Days between first and last order.
+        data_tests:
+          - positive_value: {allow_zero: true}
+
+  - name: slvr_product_performance
+    description: Per-product sales totals computed from order lines (one row per product that sold).
+    data_tests:
+      - reconcile_sum:
+          column_name: total_revenue
+          compare_model: ref('brnz_order_details')
+          compare_column: line_total
+    columns:
+      - name: product_id
+        description: Product identifier.
+        data_tests:
+          - unique
+          - not_null
+          - relationships: {to: ref('slvr_products'), field: product_id}
+      - name: times_ordered
+        description: Number of distinct orders containing the product.
+        data_tests: [positive_value]
+      - name: total_quantity_sold
+        description: Units sold.
+        data_tests: [positive_value]
+      - name: total_revenue
+        description: Sum of line totals.
+        data_tests:
+          - positive_value: {allow_zero: true}
+      - name: avg_selling_price
+        description: Average unit price charged.
+
+  - name: slvr_territory_performance
+    description: Per-territory order totals with territory attributes.
+    data_tests:
+      - reconcile_sum:
+          column_name: total_revenue
+          compare_model: ref('brnz_orders')
+          compare_column: total_amount
+    columns:
+      - name: territory_id
+        description: Territory identifier.
+        data_tests:
+          - unique
+          - not_null
+          - relationships: {to: ref('brnz_territories'), field: territory_id}
+      - name: territory_name
+        description: Territory name.
+        data_tests: [not_null]
+      - name: country_region_code
+        description: Country/region code.
+      - name: territory_group
+        description: North America, Europe or Pacific.
+      - name: total_orders
+        description: Number of orders booked in the territory.
+        data_tests: [positive_value]
+      - name: total_revenue
+        description: Sum of order totals.
+        data_tests: [positive_value]
+      - name: avg_order_value
+        description: Average order total.
+        data_tests: [positive_value]
