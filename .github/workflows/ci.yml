@@ -160,7 +160,7 @@ jobs:
           cache-dependency-path: airflow/requirements.txt
       - name: Install Airflow 2.7.1 (official constraints)
         run: |
-          pip install "apache-airflow==2.7.1" pytest==7.4.4 \
+          pip install "apache-airflow==2.7.1" pytest \
             --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.7.1/constraints-3.11.txt"
       - name: Run DAG and alerting tests
         env:
