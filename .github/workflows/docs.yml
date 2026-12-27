@@ -27,7 +27,7 @@ jobs:
       DBT_PROFILES_DIR: ${{ github.workspace }}/dbt
       DBT_TRIGGERED_BY: github-actions-docs
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-dbt
       - uses: ./.github/actions/setup-sqlserver
       - name: Build models and generate docs
