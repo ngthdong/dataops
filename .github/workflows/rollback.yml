@@ -61,7 +61,7 @@ jobs:
           fi
           echo "Rollback of $TARGET ($MODE ${ROLLBACK_REF}) requested by $GITHUB_ACTOR: $REASON" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.mode == 'redeploy' && github.event.inputs.ref || github.sha }}
 
